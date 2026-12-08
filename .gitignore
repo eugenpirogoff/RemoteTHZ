@@ -1,0 +1,7 @@
+build/
+tools/.venv/
+upstream/
+.DS_Store
+secrets.yaml
+__pycache__/
+*.pyc
