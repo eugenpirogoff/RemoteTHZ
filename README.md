@@ -41,8 +41,10 @@ With **No WiFi** at boot, the probe only listens and logs to the SD card.
 
 ## Hardware
 
-* M5Stack Cardputer ADV (StampS3A, ESP32-S3FN8, no PSRAM)
-* M5Stack Unit CAN, isolated (CA-IS3050G), on Port A
+* [M5Stack Cardputer ADV](https://shop.m5stack.com/products/m5stack-cardputer-adv-version-esp32-s3)
+  (StampS3A, ESP32-S3FN8, no PSRAM)
+* [M5Stack Unit CAN](https://shop.m5stack.com/products/canbus-unitca-is3050g),
+  isolated (CA-IS3050G, SKU U085), on Port A
 
 | Unit CAN | wire   | Cardputer Port A | firmware |
 |----------|--------|------------------|----------|
