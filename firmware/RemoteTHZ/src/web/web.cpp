@@ -2,6 +2,7 @@
 
 #include <ArduinoJson.h>
 #include <SD.h>
+#include <Update.h>
 #include <esp_http_server.h>
 #include <sys/time.h>
 
@@ -230,7 +231,34 @@ static esp_err_t finish(Ctx& c) {
 struct Route {
     std::function<void()> fn;
     bool auth;
+    std::function<void(Print&)> direct;  // set: streamed to the socket, see directRoute
 };
+
+// Answer written straight to the socket in 1 KB chunks while the handler runs:
+// for answers read from the SD card (history, states, daily), which grow with
+// the day and must never be held in RAM. Only the server task uses it.
+struct ChunkOut : Print {
+    httpd_req_t* r;
+    static char buf[1024];
+    size_t n = 0;
+    esp_err_t e = ESP_OK;
+    explicit ChunkOut(httpd_req_t* req) : r(req) {}
+    void flush() override {
+        if (n && e == ESP_OK) e = httpd_resp_send_chunk(r, buf, n);
+        n = 0;
+    }
+    size_t write(uint8_t c) override {
+        if (e != ESP_OK) return 0;  // client gone: the handler finishes without sending
+        if (n == sizeof(buf)) flush();
+        buf[n++] = char(c);
+        return 1;
+    }
+    size_t write(const uint8_t* p, size_t len) override {
+        for (size_t i = 0; i < len; i++) write(p[i]);
+        return e == ESP_OK ? len : 0;
+    }
+};
+char ChunkOut::buf[1024];
 
 static constexpr size_t kMaxBody = 64 * 1024;  // preset imports are the largest
 
@@ -272,6 +300,14 @@ static esp_err_t dispatch(httpd_req_t* r) {
         c.form = strstr(ct, "application/x-www-form-urlencoded") != nullptr;
     }
     s_ctx = &c;
+    if (route->direct && (!route->auth || authorized())) {
+        httpd_resp_set_type(r, "application/json");
+        ChunkOut out(r);
+        route->direct(out);  // without the shared lock: it takes it briefly itself
+        s_ctx = nullptr;
+        out.flush();
+        return out.e == ESP_OK ? httpd_resp_send_chunk(r, nullptr, 0) : out.e;
+    }
     if (!route->auth || authorized()) {
         core::Lock lock;  // shared state: only while building the answer
         route->fn();
@@ -279,6 +315,47 @@ static esp_err_t dispatch(httpd_req_t* r) {
     }
     s_ctx = nullptr;
     return finish(c);  // network I/O without the lock
+}
+
+// Firmware update over WiFi: POST /api/firmware with the .bin as the raw body
+// (make ota IP=<ip> TOKEN=<token>). Needs the access token. Streamed into the
+// other OTA slot in 4 KB pieces; the image is verified before the probe
+// restarts into it, otherwise the old firmware stays. Not under the shared
+// lock: the main loop keeps running while the image is written.
+static esp_err_t firmwareUpload(httpd_req_t* r) {
+    char auth[48] = "";
+    httpd_req_get_hdr_value_str(r, "Authorization", auth, sizeof(auth));
+    auto reply = [&](const char* status, const char* json) {
+        httpd_resp_set_status(r, status);
+        httpd_resp_set_type(r, "application/json");
+        return httpd_resp_send(r, json, HTTPD_RESP_USE_STRLEN);
+    };
+    if (strncmp(auth, "Bearer ", 7) != 0 || s_token != auth + 7)
+        return reply("401 Unauthorized", R"({"error":"unauthorized: token is shown on the Cardputer"})");
+    if (r->content_len < 100000 || !Update.begin(r->content_len))
+        return reply("400 Bad Request", R"({"error":"not a firmware image, or no room for it"})");
+    sdlog::event("firmware_update", String(unsigned(r->content_len)) + " bytes");
+    static char buf[4096];
+    size_t got = 0;
+    int timeouts = 0;
+    while (got < r->content_len) {
+        const int n = httpd_req_recv(r, buf, std::min(sizeof(buf), r->content_len - got));
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) continue;
+        if (n <= 0 || Update.write(reinterpret_cast<uint8_t*>(buf), n) != size_t(n)) {
+            Update.abort();
+            return reply("500 Internal Server Error", R"({"error":"upload interrupted, old firmware kept"})");
+        }
+        got += n;
+    }
+    if (!Update.end(true))
+        return reply("500 Internal Server Error", R"({"error":"image check failed, old firmware kept"})");
+    reply("200 OK", R"({"ok":true,"restarting":true})");
+    core::lock();
+    sdlog::stop();  // close the log files cleanly
+    core::unlock();
+    delay(500);
+    ESP.restart();
+    return ESP_OK;
 }
 
 template <typename F>
@@ -294,6 +371,17 @@ static void addRoute(const char* path, httpd_method_t method, bool auth, F fn) {
 template <typename F>
 static void route(const char* path, httpd_method_t method, F fn) {
     addRoute(path, method, true, fn);
+}
+
+// GET answer streamed while it is written; the handler must lock what it reads
+// from shared state itself. arg() works inside it.
+static void directRoute(const char* path, std::function<void(Print&)> fn) {
+    httpd_uri_t u = {};
+    u.uri = path;
+    u.method = HTTP_GET;
+    u.handler = dispatch;
+    u.user_ctx = new Route{nullptr, true, fn};
+    httpd_register_uri_handler(s_httpd, &u);
 }
 
 // JSON like every other answer, so the page can show the reason.
@@ -322,6 +410,11 @@ void begin(const String& token) {
         return;
     }
     httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, notFound);
+    httpd_uri_t fw = {};
+    fw.uri = "/api/firmware";
+    fw.method = HTTP_POST;
+    fw.handler = firmwareUpload;
+    httpd_register_uri_handler(s_httpd, &fw);
     httpd_register_err_handler(s_httpd, HTTPD_405_METHOD_NOT_ALLOWED, wrongMethod);
 
     addRoute("/", HTTP_GET, false, []() {
@@ -385,9 +478,7 @@ void begin(const String& token) {
         api::logStatus(d.to<JsonObject>());
         sendJson(d);
     });
-    route("/api/files", HTTP_GET, []() {
-        api::files(stream());
-    });
+    directRoute("/api/files", [](Print& o) { api::files(o); });
     route("/api/file", HTTP_GET, []() {
         const String name = arg("name");
         const String p = sdlog::path(name);
@@ -427,6 +518,20 @@ void begin(const String& token) {
             faults::tableJson(out);
             out.print('}');
         }
+    });
+    route("/api/canid", HTTP_POST, []() {
+        const String v = arg("id");
+        const long id = strtol(v.c_str(), nullptr, 16);
+        if (!poller::validClientCanId(uint16_t(id)) || id > 0x7ff)
+            return sendError("CAN id must be hex 680-6FF (not 6A1, the Heizmodul)");
+        core::settings().canId = uint16_t(id);
+        core::saveSettings();
+        poller::setClientCanId(uint16_t(id));
+        JsonDocument d;
+        char b[8];
+        snprintf(b, sizeof(b), "0x%03X", unsigned(id));
+        d["client_can_id"] = b;
+        sendJson(d);
     });
     route("/api/writes", HTTP_POST, []() {
         String err;
@@ -481,12 +586,9 @@ void begin(const String& token) {
         faults::toJson(d["faults"].to<JsonObject>(), 5);
         sendJson(d);
     });
-    route("/api/history", HTTP_GET, []() {
-        metrics::historyJson(stream(), arg("hours").toInt(), arg("keys"), arg("step").toInt());
-    });
-    route("/api/daily", HTTP_GET, []() {
-        metrics::dailyJson(stream(), arg("days").toInt());
-    });
+    directRoute("/api/history", [](Print& o) { metrics::historyJson(o, arg("hours").toInt()); });
+    directRoute("/api/states", [](Print& o) { metrics::statesJson(o, arg("hours").toInt()); });
+    directRoute("/api/daily", [](Print& o) { metrics::dailyJson(o, arg("days").toInt()); });
     route("/api/site", HTTP_POST, []() {
         core::settings().site = arg("site");
         core::saveSettings();

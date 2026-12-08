@@ -9,7 +9,19 @@
 
 namespace poller {
 
-constexpr uint16_t kClientCanId = 0x6a3;  // esp32-can uses upstream's default 0x6a2
+// The probe's own CAN id. Default 0x6a2 = upstream's client id, which the THZ
+// answers (it ignored 0x6a3 in a test at home: 814 requests, no answer).
+// Adjustable in the web Device tab (0x680-0x6FF, saved in flash).
+constexpr uint16_t kDefaultClientCanId = 0x6a2;
+uint16_t clientCanId();
+bool validClientCanId(uint16_t id);
+void setClientCanId(uint16_t id);  // drops the conflict state and frames still queued
+
+// Another device sends with the probe's id (e.g. esp32-can still plugged in):
+// the probe stops transmitting until it has been quiet for 60 s.
+void noteForeignClient();
+bool sendRaw(const uint8_t d[7]);  // a raw 7-byte frame with the probe's id (blocked during a conflict)
+bool clientConflict();
 
 void start();  // builds the poll list from the store's model, queues a full sweep
 void stop();

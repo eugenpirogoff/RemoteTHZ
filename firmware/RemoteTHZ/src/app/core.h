@@ -14,6 +14,7 @@ struct Settings {
     String pass;
     uint8_t lastMode = 0;  // 0 none, 1 logging, 2 interface
     String site;           // dashboard history/daily files; "" = WiFi name
+    uint16_t canId = 0x6a2;  // the probe's own CAN id in WiFi mode (web Device tab)
 };
 
 Settings& settings();

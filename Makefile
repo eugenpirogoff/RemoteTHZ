@@ -9,7 +9,7 @@ BUILD   := build
 # The bundled ctags is x86-only; use Homebrew universal-ctags on Apple silicon.
 CTAGS_DIR ?= $(dir $(shell which ctags))
 
-.PHONY: build upload monitor sync clean test presets
+.PHONY: ota build upload monitor sync clean test presets
 
 presets:
 	python3 tools/embed_presets.py
@@ -21,6 +21,12 @@ build: presets
 
 upload: build
 	arduino-cli upload --fqbn $(FQBN) --input-dir $(BUILD) -p $(PORT) $(SKETCH)
+
+# Firmware update over WiFi: make ota IP=192.168.20.95 TOKEN=<token from the screen>
+ota: build
+	@test -n "$(IP)" -a -n "$(TOKEN)" || (echo "usage: make ota IP=<ip> TOKEN=<token>"; exit 1)
+	curl --fail-with-body -sS -H "Authorization: Bearer $(TOKEN)" -H "Content-Type: application/octet-stream" \
+	  --data-binary @$(BUILD)/RemoteTHZ.ino.bin http://$(IP)/api/firmware; echo
 
 monitor:
 	arduino-cli monitor -p $(PORT) -c baudrate=115200

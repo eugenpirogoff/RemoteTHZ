@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../hw/sdlog.h"
+#include "core.h"
 #include "../thz/poller.h"
 #include "../thz/store.h"
 
@@ -85,6 +86,26 @@ static uint32_t nowSec() { return clockValid() ? uint32_t(time(nullptr)) : milli
 static String dir() { return "/sites/" + s_site; }
 
 static float val(const char* id) { return thz::Store::get().value(id); }
+
+// Streams into any Print (the web answer is a chain of small blocks), so no
+// large contiguous String or copy of the ring is needed on a heap without PSRAM.
+struct Out {
+    Print& p;
+    Out& operator+=(const char* s) { p.print(s); return *this; }
+    Out& operator+=(const String& s) { p.print(s); return *this; }
+    Out& operator+=(char c) { p.write(uint8_t(c)); return *this; }
+    Out& operator+=(uint32_t v) { p.print(v); return *this; }
+    Out& operator+=(int v) { p.print(v); return *this; }
+};
+
+static void appendNum(Out& out, float v) {
+    if (std::isnan(v)) out += "null";
+    else out.p.print(v, 2);
+}
+
+// Streams the last `hours` (max 24) of 5-min buckets straight from
+// <site>/history.csv plus the running bucket: nothing is kept in RAM.
+// {"bucket_s":300,"clock":"epoch","cols":["time",series...],"rows":[[t,v...],...]}
 
 static float fanPower() {
     for (const auto& d : thz::Store::get().derived())
@@ -304,6 +325,8 @@ static void integrate(uint32_t ms) {
     }
 }
 
+static void resetStates();
+
 void setSite(const String& site) {
     String s;
     for (size_t i = 0; i < site.length() && s.length() < 32; i++) {
@@ -314,6 +337,7 @@ void setSite(const String& site) {
     if (s == s_site && s_loaded) return;
     if (s_loaded) saveToday();  // keep the old site's day
     s_site = s;
+    resetStates();  // the new site gets its starting states recorded
     s_curOpen = false;
     s_today = Day();
     s_loaded = false;
@@ -323,7 +347,196 @@ String site() { return s_site; }
 
 void flush() { saveToday(); }
 
+// ---- operating state changes --------------------------------------------------
+// Every change of what the heat pump does (compressor, heating, hot water,
+// heating rod, defrost, utility block, summer mode, cooling, program) is
+// appended to /sites/<site>/states.csv with the likely reason, inferred from
+// the values at that moment. Nothing stays in RAM but the last state.
+
+struct Tracked {
+    const char* key;   // entity id
+    String last;       // "" = unknown yet
+};
+static Tracked s_tracked[] = {
+    {"VERDICHTER", ""},       {"HEIZEN", ""},          {"WARMWASSERBEREITUNG", ""}, {"ELEKTRISCHE_NACHERWAERMUNG", ""},
+    {"ABTAUEN_VERDAMPFER", ""}, {"EVU_SPERRE", ""},     {"SOMMERBETRIEB_AKTIV", ""}, {"KUEHLEN", ""},
+    {"PROGRAMMSCHALTER", ""},
+};
+static uint32_t s_lastStateCheck = 0;
+static void resetStates() {
+    for (auto& tr : s_tracked) tr.last = "";
+}
+
+static String stateOf(const char* id) {
+    const auto& st = thz::Store::get();
+    const int i = st.findEntity(id);
+    if (i < 0 || !st.state(i).has) return String();
+    if (!strcmp(id, "PROGRAMMSCHALTER")) return String(st.format(i).c_str());
+    return st.state(i).f > 0.5f ? "1" : "0";
+}
+static bool on(const char* id) { return stateOf(id) == "1"; }
+static String num(const char* id, int dec = 1) {
+    const float v = val(id);
+    return std::isnan(v) ? String("?") : String(v, dec);
+}
+
+// Likely reason for a change, from the values right now (German, like the dashboard).
+static String reasonFor(const char* key, bool nowOn, const String& from, const String& to) {
+    const String k = key;
+    const String aussen = "Außen " + num("AUSSENTEMP") + " °C";
+    if (k == "WARMWASSERBEREITUNG") {
+        const float soll = val("SPEICHERSOLLTEMP"), leg = val("WW_TEMP_LEGIONELLEN");
+        if (nowOn) {
+            if (!std::isnan(soll) && !std::isnan(leg) && soll >= leg - 0.5f)
+                return "Legionellenschutz: Speicher " + num("SPEICHERISTTEMP") + " °C, Soll " + num("SPEICHERSOLLTEMP") + " °C";
+            return "Warmwasser angefordert: Speicher " + num("SPEICHERISTTEMP") + " °C unter Soll " + num("SPEICHERSOLLTEMP") +
+                   " °C − Hysterese " + num("HYSTERESE_WW") + " K";
+        }
+        return "Warmwasser fertig: Speicher " + num("SPEICHERISTTEMP") + " °C, Soll " + num("SPEICHERSOLLTEMP") + " °C";
+    }
+    if (k == "HEIZEN") {
+        if (nowOn) return "Heizbedarf: Vorlauf " + num("VORLAUFISTTEMP") + " °C, Soll " + num("VORLAUFSOLLTEMP") + " °C, " + aussen;
+        if (on("WARMWASSERBEREITUNG")) return "Vorrang Warmwasser (Heizen pausiert)";
+        if (on("ABTAUEN_VERDAMPFER")) return "Abtauen (Heizen pausiert)";
+        if (on("EVU_SPERRE")) return "EVU-Sperre durch den Netzbetreiber";
+        if (on("SOMMERBETRIEB_AKTIV")) return "Sommerbetrieb: " + aussen + ", Grenze " + num("SOMMERBETRIEB_TEMP") + " °C";
+        const String prog = stateOf("PROGRAMMSCHALTER");
+        if (prog.length() && prog != "Automatik" && prog != "Tagbetrieb" && prog != "Absenkbetrieb" && prog != "Komfortbetrieb")
+            return "Programm " + prog;
+        return "Heizbedarf gedeckt: Vorlauf " + num("VORLAUFISTTEMP") + " °C, Soll " + num("VORLAUFSOLLTEMP") + " °C";
+    }
+    if (k == "VERDICHTER") {
+        if (nowOn) {
+            if (on("ABTAUEN_VERDAMPFER")) return "Abtauen";
+            if (on("WARMWASSERBEREITUNG")) return "für Warmwasser";
+            if (on("HEIZEN")) return "für Heizen";
+            if (on("KUEHLEN")) return "für Kühlen";
+            return "Anforderung (" + aussen + ")";
+        }
+        if (on("EVU_SPERRE")) return "EVU-Sperre";
+        if (!on("HEIZEN") && !on("WARMWASSERBEREITUNG")) return "keine Anforderung (Heizen und Warmwasser aus)";
+        return "Takt-Pause / Mindeststillstand";
+    }
+    if (k == "ELEKTRISCHE_NACHERWAERMUNG") {
+        if (!nowOn) return "Heizstab aus";
+        const String why = on("WARMWASSERBEREITUNG") ? "für Warmwasser" : on("ABTAUEN_VERDAMPFER") ? "beim Abtauen" : "für Heizen";
+        return "Heizstab zugeschaltet " + why + ": " + aussen + ", Freigabe unter " + num("TEMP_FREIGABE_NE") + " °C";
+    }
+    if (k == "ABTAUEN_VERDAMPFER") return nowOn ? "Verdampfer vereist, Abtauen: " + aussen : "Abtauen beendet";
+    if (k == "EVU_SPERRE") return nowOn ? "Netzbetreiber sperrt (EVU-Signal)" : "EVU-Sperre aufgehoben";
+    if (k == "SOMMERBETRIEB_AKTIV")
+        return (nowOn ? "über" : "unter") + String(" Sommergrenze ") + num("SOMMERBETRIEB_TEMP") + " °C: " + aussen;
+    if (k == "KUEHLEN") return nowOn ? "Kühlen an: " + aussen : "Kühlen aus";
+    if (k == "PROGRAMMSCHALTER") return "Programm " + from + " → " + to + " (Bedienteil, Web oder Zeitprogramm)";
+    return String();
+}
+
+static void appendState(uint32_t t, const char* key, const String& value, String reason) {
+    if (!clockValid() || !sdDir()) return;
+    const String p = dir() + "/states.csv";
+    const bool fresh = !SD.exists(p);
+    File f = SD.open(p, FILE_APPEND);
+    if (!f) return;
+    if (fresh) f.print("time,key,value,reason\n");
+    reason.replace(",", ";");
+    reason.replace("\n", " ");
+    f.printf("%lu,%s,%s,%s\n", (unsigned long)t, key, value.c_str(), reason.c_str());
+    f.close();
+}
+
+static void checkStates() {
+    const uint32_t ms = millis();
+    if (ms - s_lastStateCheck < 2000) return;
+    s_lastStateCheck = ms;
+    if (!clockValid()) return;
+    const uint32_t t = nowSec();
+    // All new states first, then the reasons: they look at each other
+    // (heating off while hot water came on = hot water priority).
+    String now[std::size(s_tracked)];
+    for (size_t i = 0; i < std::size(s_tracked); i++) now[i] = stateOf(s_tracked[i].key);
+    for (size_t i = 0; i < std::size(s_tracked); i++) {
+        auto& tr = s_tracked[i];
+        if (now[i].isEmpty() || now[i] == tr.last) continue;
+        const String reason = tr.last.isEmpty() ? String("Stand bei Start der Aufzeichnung")
+                                                : reasonFor(tr.key, now[i] == "1", tr.last, now[i]);
+        appendState(t, tr.key, now[i], reason);
+        tr.last = now[i];
+    }
+}
+
+// Called without the shared lock: the answer goes out over WiFi while it is
+// written. The lock is held only to open the file and copy the running bucket.
+static File openShared(const char* name, bool needClock) {
+    core::Lock lock;
+    return (!needClock || clockValid()) && sdDir() ? SD.open(dir() + name, FILE_READ) : File();
+}
+
+void statesJson(Print& sink, uint32_t hours) {
+    const uint32_t span = std::min<uint32_t>(hours ? hours : 24, 24 * 7) * 3600, now = nowSec();
+    const uint32_t from = now > span ? now - span : 0;
+    Out out{sink};
+    out += "{\"from\":";
+    out += from;
+    out += ",\"now\":";
+    out += now;
+    out += ",\"rows\":[";
+    bool first = true;
+    auto emit = [&](uint32_t t, const String& key, const String& value, const String& reason) {
+        if (!first) out += ',';
+        first = false;
+        out += '[';
+        out += t;
+        out += ",\"";
+        out += key;
+        out += "\",\"";
+        out += value;
+        out += "\",\"";
+        String r = reason;
+        r.replace("\\", "/");
+        r.replace("\"", "'");
+        out += r;
+        out += "\"]";
+    };
+    File f = openShared("/states.csv", true);
+    if (f) {
+        // The state each key had when the window opens, then every change inside it.
+        String before[std::size(s_tracked)];
+        f.readStringUntil('\n');  // header
+        const size_t tail = 200000;
+        if (f.size() > tail) {
+            f.seek(f.size() - tail);
+            f.readStringUntil('\n');
+        }
+        bool opened = false;
+        while (f.available()) {
+            String line = f.readStringUntil('\n');
+            line.trim();
+            if (line.isEmpty()) continue;
+            const std::vector<String> v = splitCsv(line);
+            if (v.size() < 3) continue;
+            const uint32_t t = strtoul(v[0].c_str(), nullptr, 10);
+            if (t < from) {
+                for (size_t i = 0; i < std::size(s_tracked); i++)
+                    if (v[1] == s_tracked[i].key) before[i] = v[2];
+                continue;
+            }
+            if (!opened) {
+                opened = true;
+                for (size_t i = 0; i < std::size(s_tracked); i++)
+                    if (before[i].length()) emit(from, s_tracked[i].key, before[i], "");
+            }
+            emit(t, v[1], v[2], v.size() > 3 ? v[3] : String());
+        }
+        if (!opened)
+            for (size_t i = 0; i < std::size(s_tracked); i++)
+                if (before[i].length()) emit(from, s_tracked[i].key, before[i], "");
+        f.close();
+    }
+    out += "]}";
+}
+
 void tick() {
+    checkStates();
     const uint32_t ms = millis();
     if (ms - s_lastSample < kSampleMs) return;
     s_lastSample = ms;
@@ -418,32 +631,18 @@ void dashboard(JsonObject o) {
     put(tot, "nhz_kwh_heute", s_today.nhzWh / 1000.0, 3);
 }
 
-// Streams into any Print (the web answer is a chain of small blocks), so no
-// large contiguous String or copy of the ring is needed on a heap without PSRAM.
-struct Out {
-    Print& p;
-    Out& operator+=(const char* s) { p.print(s); return *this; }
-    Out& operator+=(const String& s) { p.print(s); return *this; }
-    Out& operator+=(char c) { p.write(uint8_t(c)); return *this; }
-    Out& operator+=(uint32_t v) { p.print(v); return *this; }
-    Out& operator+=(int v) { p.print(v); return *this; }
-};
-struct StringPrint : Print {
-    String s;
-    size_t write(uint8_t c) override { s += char(c); return 1; }
-};
-
-static void appendNum(Out& out, float v) {
-    if (std::isnan(v)) out += "null";
-    else out.p.print(v, 2);
-}
-
-// Streams the last `hours` (max 24) of 5-min buckets straight from
-// <site>/history.csv plus the running bucket: nothing is kept in RAM.
-// {"bucket_s":300,"clock":"epoch","cols":["time",series...],"rows":[[t,v...],...]}
-void historyJson(Print& sink, uint32_t hours, const String&, uint32_t) {
+void historyJson(Print& sink, uint32_t hours) {
     const uint32_t span = std::min<uint32_t>(hours ? hours : 24, 24) * 3600, now = nowSec();
     const uint32_t from = now > span ? now - span : 0;
+    bool curOpen;
+    uint32_t curT;
+    float cur[kN];
+    {
+        core::Lock lock;
+        curOpen = s_curOpen && s_cur.t >= from;
+        curT = s_cur.t;
+        for (size_t i = 0; i < kN; i++) cur[i] = s_cnt[i] ? float(s_sum[i] / s_cnt[i]) : NAN;
+    }
     Out out{sink};
     out += "{\"bucket_s\":";
     out += kBucketS;
@@ -457,7 +656,7 @@ void historyJson(Print& sink, uint32_t hours, const String&, uint32_t) {
     }
     out += "],\"rows\":[";
     bool first = true;
-    File f = clockValid() && sdDir() ? SD.open(dir() + "/history.csv", FILE_READ) : File();
+    File f = openShared("/history.csv", true);
     if (f) {
         const String header = f.readStringUntil('\n');
         const std::vector<String> cols = splitCsv(header);
@@ -496,26 +695,27 @@ void historyJson(Print& sink, uint32_t hours, const String&, uint32_t) {
         }
         f.close();
     }
-    if (s_curOpen && s_cur.t >= from) {  // the running bucket
+    if (curOpen) {  // the running bucket
         if (!first) out += ',';
         out += '[';
-        out += uint32_t(s_cur.t);
+        out += curT;
         for (size_t i = 0; i < kN; i++) {
             out += ',';
-            appendNum(out, s_cnt[i] ? float(s_sum[i] / s_cnt[i]) : NAN);
+            appendNum(out, cur[i]);
         }
         out += ']';
     }
     out += "]}";
 }
 
-String historyJson(uint32_t hours, const String& keys, uint32_t step) {
-    StringPrint sp;
-    historyJson(sp, hours, keys, step);
-    return sp.s;
-}
-
 void dailyJson(Print& sink, uint32_t days) {
+    String todayDate;
+    std::vector<String> todayRow;
+    {
+        core::Lock lock;
+        todayDate = s_today.date;
+        if (todayDate.length()) todayRow = dayRow(s_today);
+    }
     Out out{sink};
     out += "{\"cols\":[";
     for (size_t i = 0; i < kDC; i++) {
@@ -545,7 +745,7 @@ void dailyJson(Print& sink, uint32_t days) {
         out += ']';
     };
     // Finished days straight from the card: count, skip the older ones, stream the rest.
-    File f = sdDir() ? SD.open(dir() + "/daily.csv", FILE_READ) : File();
+    File f = openShared("/daily.csv", false);
     if (f) {
         size_t n = 0;
         f.readStringUntil('\n');  // header
@@ -562,16 +762,10 @@ void dailyJson(Print& sink, uint32_t days) {
         }
         f.close();
     }
-    if (s_today.date.length()) emit(dayRow(s_today));
+    if (todayDate.length()) emit(todayRow);
     out += "],\"today\":\"";
-    out += s_today.date;
+    out += todayDate;
     out += "\"}";
-}
-
-String dailyJson(uint32_t days) {
-    StringPrint sp;
-    dailyJson(sp, days);
-    return sp.s;
 }
 
 }  // namespace metrics

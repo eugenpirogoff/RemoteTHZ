@@ -170,7 +170,38 @@ void refreshAll() {
         if (it.interval_ms) queueRead(it.node, it.prop);  // not the extras this pump does not know
 }
 
-static bool sendFrame(const uint8_t d[7]) { return canbus::send(kClientCanId, d, 7); }
+static uint32_t s_conflictMs = 0;
+static uint16_t s_canId = kDefaultClientCanId;
+
+uint16_t clientCanId() { return s_canId; }
+// Client range of the bus; 0x6a1 is the Heizmodul.
+bool validClientCanId(uint16_t id) { return id >= 0x680 && id <= 0x6ff && id != 0x6a1; }
+void setClientCanId(uint16_t id) {
+    if (!validClientCanId(id) || id == s_canId) return;
+    s_canId = id;
+    s_conflictMs = 0;
+    canbus::clearTx();
+    char b[32];
+    snprintf(b, sizeof(b), "0x%03X", id);
+    sdlog::event("client_can_id", b);
+}
+
+void noteForeignClient() {
+    if (!clientConflict()) {
+        char b[80];
+        snprintf(b, sizeof(b), "another device sends with 0x%03X: probe stops transmitting", s_canId);
+        sdlog::event("client_conflict", b);
+    }
+    s_conflictMs = millis();
+    if (!s_conflictMs) s_conflictMs = 1;
+}
+
+bool clientConflict() { return s_conflictMs && millis() - s_conflictMs < 60000; }
+
+// Every probe transmission goes through here (reads, writes, raw frames).
+static bool sendFrame(const uint8_t d[7]) { return !clientConflict() && canbus::send(s_canId, d, 7); }
+
+bool sendRaw(const uint8_t d[7]) { return sendFrame(d); }
 
 bool requestNow(thz::Node n, uint16_t prop) {
     uint8_t d[7];

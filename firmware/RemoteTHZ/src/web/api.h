@@ -20,8 +20,7 @@ void bus(JsonObject o);
 void logStatus(JsonObject o);
 bool logStart(const String& mode, const String& node, const String& prop, bool changesOnly, String& err);
 void logStop();
-void files(JsonArray a);
-void files(Print& out);  // {"files":[...]} streamed, unsorted
+void files(Print& out);  // {"files":[...]} unsorted; call without the shared lock
 bool readFile(const String& name, uint32_t offset, uint32_t length, JsonObject out, String& err);
 bool deleteFile(const String& name, String& err);
 int deleteAllLogs(uint64_t& bytes);  // all log files except the running session

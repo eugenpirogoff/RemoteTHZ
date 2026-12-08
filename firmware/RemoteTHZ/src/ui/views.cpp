@@ -4,6 +4,7 @@
 #include <time.h>
 
 #include "../thz/faults.h"
+#include "../thz/poller.h"
 
 #include <algorithm>
 #include <vector>
@@ -65,6 +66,12 @@ String heatPumpStatus(uint16_t& color) {
     if (strcmp(st.state, "running") != 0) {
         color = ui::kErr;
         return String("CAN ") + st.state;
+    }
+    if (poller::clientConflict()) {
+        color = ui::kWarn;
+        char b[40];
+        snprintf(b, sizeof(b), "0x%03X in use by other", poller::clientCanId());
+        return b;
     }
     if (s_lastAnswerMs) {
         const uint32_t age = (now - s_lastAnswerMs) / 1000;

@@ -109,7 +109,8 @@ void bus(JsonObject o) {
     o["poll_items"] = poller::pollItems();
     o["writes"] = poller::writesAllowed() ? "unlocked" : "locked";
     o["bitrate"] = 20000;
-    o["client_can_id"] = hexId(poller::kClientCanId, 3);
+    o["client_can_id"] = hexId(poller::clientCanId(), 3);
+    o["client_conflict"] = poller::clientConflict();
     o["rx"] = s.rx;
     o["tx"] = s.tx;
     o["tx_failed"] = s.tx_failed;
@@ -442,25 +443,24 @@ bool logStart(const String& mode, const String& node, const String& prop, bool c
 
 void logStop() { sdlog::stop(); }
 
+// Called without the shared lock (streamed to the socket while it is listed):
+// only the active name and the mount are read under it. FatFs locks the card.
 void files(Print& out) {
-    const String cur = sdlog::active() ? sdlog::currentName() : String();
+    String cur;
+    bool ok;
+    {
+        core::Lock lock;
+        cur = sdlog::active() ? sdlog::currentName() : String();
+        ok = sdlog::mount();
+    }
     out.print("{\"files\":[");
     bool first = true;
-    sdlog::forEachFile([&](const char* name, uint32_t size) {
+    if (ok) sdlog::forEachFile([&](const char* name, uint32_t size) {
         out.printf("%s{\"name\":\"%s\",\"size\":%u,\"active\":%s}", first ? "" : ",", name, unsigned(size),
                    cur.length() && strncmp(name, cur.c_str(), cur.length()) == 0 ? "true" : "false");
         first = false;
     });
     out.print("]}");
-}
-
-void files(JsonArray a) {
-    for (const auto& f : sdlog::list()) {
-        JsonObject o = a.add<JsonObject>();
-        o["name"] = f.name;
-        o["size"] = f.size;
-        o["active"] = sdlog::active() && f.name.startsWith(sdlog::currentName());
-    }
 }
 
 bool readFile(const String& name, uint32_t offset, uint32_t length, JsonObject out, String& err) {
@@ -527,8 +527,9 @@ bool sendRaw(const String& hex, String& err) {
             return false;
         }
     for (; n < 7; n++) d[n] = strtol(h.substring(2 * n, 2 * n + 2).c_str(), nullptr, 16);
-    if (!canbus::send(poller::kClientCanId, d, 7)) {
-        err = "transmit failed";
+    if (!poller::sendRaw(d)) {
+        err = poller::clientConflict() ? "another device sends with the probe's CAN id; the probe stays silent"
+                                       : "transmit failed";
         return false;
     }
     sdlog::event("raw_frame", h);

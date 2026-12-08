@@ -27,6 +27,7 @@ void loadSettings() {
     s_settings.pass = p.getString("pass", "");
     s_settings.lastMode = p.getUChar("mode", 0);
     s_settings.site = p.getString("site", "");
+    s_settings.canId = p.getUShort("canid", s_settings.canId);
     p.end();
 }
 
@@ -38,6 +39,7 @@ void saveSettings() {
     p.putString("pass", s_settings.pass);
     p.putUChar("mode", s_settings.lastMode);
     p.putString("site", s_settings.site);
+    p.putUShort("canid", s_settings.canId);
     p.end();
 }
 
@@ -104,6 +106,7 @@ size_t pump(size_t maxFrames) {
     size_t n = 0;
     canbus::Frame f;
     while (n < maxFrames && canbus::pop(f, 0)) {
+        if (!f.tx && f.id == poller::clientCanId()) poller::noteForeignClient();  // our id, but not us
         const thz::FrameResult r = thz::Store::get().onFrame(f);
         sdlog::log(f, r);
         n++;

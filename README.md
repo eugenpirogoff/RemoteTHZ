@@ -33,8 +33,13 @@ Before connecting:
    means the bus is terminated already, so leave out the loose 120 Ω resistor
    that comes with the unit. The board has no termination of its own.
 
-Bus: 20 kbit/s, 11-bit ids. The probe sends with id **0x6a3** so it can share
-the bus with an esp32-can running upstream's default 0x6a2.
+Bus: 20 kbit/s, 11-bit ids. The probe sends with id **0x6a2**, upstream's
+client id. The THZ 5.5 eco ignored requests from 0x6a3 (814 requests, no
+answer, while it answered another client on 0x6a0), so the probe uses the id
+the heat pump is known to answer. An esp32-can with upstream's default uses
+the same id: when the probe hears another device sending with 0x6a2 it stops
+transmitting (screen: "0x6A2 in use, unplug esp32", web header: "probe
+silent") until that device has been quiet for 60 s.
 
 ## Boot: WiFi or logging only
 
@@ -58,7 +63,7 @@ a per-node summary and the properties seen. `r` starts a new file,
 ### Interface (WiFi)
 
 * **Reads everything it can decode, never writes on its own.** It polls every
-  entity of the model with its own CAN id 0x6a3 (one request per 250 ms,
+  entity of the model with CAN id 0x6a2 (one request per 250 ms,
   like upstream). Values with an upstream interval keep it. Settings are
   re-read every 15 min, so changes made on the panel or by other clients show
   up. Properties of the model table without an entity are asked for every
@@ -77,7 +82,7 @@ a per-node summary and the properties seen. `r` starts a new file,
   * a web UI at `http://<ip>/` (overview, all entities with write controls,
     bus frames, property reads, logging control, log download)
 
-  The access token is shown on the Cardputer screen.
+  The access token is always `123456` (also shown on the Cardputer screen).
 
   The web server is ESP-IDF's `esp_http_server` in its own task: several
   connections at once, no waiting on idle keep-alive sockets. Handlers build
@@ -151,7 +156,15 @@ calculated on the probe so it works in any house:
   parameters, each editable in place.
 * **24 h history** in 5-minute averages, with the same charts as at home:
   power, hot water, heating circuit, refrigerant circuit, pressures, fans, exhaust
-  air.
+  air. A red line marks the exact time a fault was raised, a dashed green
+  line when it cleared.
+* **Operating mode, 24 h:** one lane per state (compressor, heating, hot water,
+  NHZ, defrost, EVU lock, summer, cooling) plus the program switch. Hover or
+  tap a bar for the reason. Below it, the **changes and faults** table lists
+  every switch with its likely cause, worked out from the values at that
+  moment (for example "hot water priority, heating paused" or "tank 42.5 °C
+  below target 48 °C − hysteresis"). The probe checks the states every 2 s
+  and appends changes to `/sites/<site>/states.csv`.
 * **Per day:** electricity and heat over the last 30 days, a monthly sum,
   heating electricity per degree day (20 °C base, only days with 5 Kd or
   more), COP per day, outdoor average, meter readings and lifetime COP.
@@ -229,6 +242,18 @@ settings of the THZ 5.5 eco at home, copied from Home Assistant (`esp32-can`).
 It also has 16 read-only setting values as reference. Six of those
 (PROP_ANTEIL_HZ, INTEGRALANTEIL_INV_HZ, MAX_NE_STUFE_HZ, BIVALENZPUNKT_HZ,
 ZEITSPERRE_NE_HZ, KORREKTUR_AT) are not in upstream's property table.
+
+## Firmware update over WiFi
+
+```sh
+make ota IP=192.168.20.95 TOKEN=123456
+```
+
+Builds, then uploads `build/RemoteTHZ.ino.bin` to `POST /api/firmware` (needs
+the token). The image goes into the other OTA slot and is verified before the
+probe restarts into it; a broken or interrupted upload keeps the old
+firmware. Takes about 10 s. The first
+install still needs USB (`make upload`).
 
 ## Memory
 

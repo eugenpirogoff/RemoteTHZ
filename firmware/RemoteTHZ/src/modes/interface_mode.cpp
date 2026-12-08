@@ -1,5 +1,5 @@
 // Interface mode: WiFi (scan + password on the keyboard, or own hotspot),
-// active CAN polling with client id 0x6a3, web UI.
+// active CAN polling with client id 0x6a2, web UI.
 #include <ESPmDNS.h>
 #include <WiFi.h>
 #include <esp_random.h>
@@ -175,12 +175,13 @@ void runInterface(const String& apInfo) {
     configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.cloudflare.com");
     MDNS.begin("remotethz");
     MDNS.addService("http", "tcp", 80);
-    const String token = randomString(6, "abcdefghijkmnpqrstuvwxyz23456789");
+    const String token = "123456";  // fixed by the owner's choice (was random per start)
     sdlog::mount();
     thz::Store::get().clear();
-    // Reads every decodable value periodically (own CAN id 0x6a3). Writes stay
+    // Reads every decodable value periodically (own CAN id 0x6a2). Writes stay
     // locked until unlocked explicitly (web header or key w).
     poller::allowWrites(false);
+    poller::setClientCanId(core::settings().canId);  // web Device tab, default 0x6a2
     if (!canbus::begin(false)) {
         ui::message("Interface", "CAN driver failed to start\n(Port A, 20 kbit/s)", ui::kErr);
         delay(3000);
