@@ -9,6 +9,36 @@ The CAN protocol and the entity set come from
 [OneESP32ToRuleThemAll](https://github.com/kr0ner/OneESP32ToRuleThemAll)
 (LGPL-3.0, vendored unmodified in `firmware/RemoteTHZ/src/wp_core`).
 
+![Dashboard: live gauges, today's energy and COP, running states](docs/dashboard.png)
+
+## Features
+
+* **Read-only by default.** It reads every value the heat pump answers and
+  never writes on its own. Writes stay locked until you unlock them.
+* **Logging to SD.** Raw frames (candump), decoded frames and a value
+  snapshot every 10 s. Works with or without WiFi.
+* **Web dashboard.** Live gauges, today's energy and COP, every setting
+  editable in place, 24 h charts and daily totals.
+* **Operating mode timeline.** When the compressor, heating, hot water,
+  heating rod, defrost or EVU lock switched, and why. Faults are marked at
+  the exact time they were raised and cleared.
+* **Fault history** with the THZ error code table.
+* **Presets.** Capture all settings, compare them with the pump, write them
+  back.
+* **Firmware updates over WiFi** (`make ota`).
+
+## Quick start
+
+1. Wire the Unit CAN to Port A and the heat pump's CAN H/L (see
+   [Hardware](#hardware)).
+2. Build and flash once over USB: `make build upload`.
+3. On the Cardputer, pick your WiFi network. The screen shows the probe's
+   address.
+4. Open `http://<ip>/` in a browser and enter the token `123456`.
+5. Later updates over WiFi: `make ota IP=<ip> TOKEN=123456`.
+
+With **No WiFi** at boot, the probe only listens and logs to the SD card.
+
 ## Hardware
 
 * M5Stack Cardputer ADV (StampS3A, ESP32-S3FN8, no PSRAM)
