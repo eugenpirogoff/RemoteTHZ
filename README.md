@@ -1,7 +1,8 @@
 # RemoteTHZ
 
-Portable CAN diagnosis probe for Stiebel Eltron / Tecalor THZ heat pumps
-(THZ 5.5 eco, 504, 404, 304). Like a pocket Home Assistant: plug it
+Portable CAN diagnosis probe for Tecalor / Stiebel Eltron THZ heat pumps
+(THZ 5.5 eco tested; THZ 504, 404 and 304 untested, see
+[Supported heat pumps](#supported-heat-pumps)). Like a pocket Home Assistant: plug it
 into the heat pump's CAN bus in any house, then log, inspect and change
 settings from the device or a browser.
 
@@ -38,6 +39,29 @@ The CAN protocol and the entity set come from
 5. Later updates over WiFi: `make ota IP=<ip> TOKEN=123456`.
 
 With **No WiFi** at boot, the probe only listens and logs to the SD card.
+
+## Supported heat pumps
+
+| Model | Status |
+|-------|--------|
+| Tecalor THZ 5.5 eco | Tested on a real heat pump: 137 of 139 values answered |
+| Tecalor THZ 504 | Included, not tested with RemoteTHZ yet |
+| Tecalor THZ 404 | Included, not tested with RemoteTHZ yet |
+| Tecalor THZ 304 | Included, not tested with RemoteTHZ yet |
+
+The value tables for all four come from OneESP32ToRuleThemAll and are
+generated at build time. Pick the model at boot (**Model**) or on the web
+UI's Device tab. If you try a 504, 404 or 304, please open an issue with
+the result.
+
+* **SOL variants** (e.g. THZ 304 SOL, 404 SOL): they run as their base
+  model. The solar values (upstream's opt-in `solar` package) are not read.
+* **Not included:** the other heat pumps OneESP32ToRuleThemAll supports
+  (Stiebel Eltron WPL 13/17/23/25, WPL-A 5/7, WPE-i, TTF 07). The protocol
+  is the same, but RemoteTHZ only builds the THZ tables, and the
+  dashboard and state tracking are built around THZ values. Adding one
+  starts with `MODELS` in `tools/gen_entities.py` and needs testing on a
+  real unit.
 
 ## Hardware
 
