@@ -191,6 +191,22 @@ The header line says which. If NTP arrives only after a file was started, a
 `clock` event records the uptime-to-epoch offset so the file can be
 converted.
 
+### Analyzing logs
+
+`tools/analyze_log.py` summarizes any of the three files without opening
+them by hand (Python 3 standard library only, a 20 MB log takes a few
+seconds): time span, fault codes, bus-error incidents, status bits
+(service, hot water, defrost, utility lock, booster heater), compressor
+runs, counters and their drops, extremes, setting changes, and for the raw
+`.log` the registers that never answer and writes from other nodes.
+
+```sh
+tools/analyze_log.py 0150.csv --hourly
+tools/analyze_log.py 0150.csv --preset presets/pirogoff-efficiency-preset.json
+tools/analyze_log.py 0150.values.csv --clock-from 0150.csv   # uptime -> local time
+tools/analyze_log.py 0150.log --clock-from 0150.csv --only raw
+```
+
 ## Dashboard (web UI, first tab)
 
 The same information as the THZ view of the home Home Assistant dashboard,
