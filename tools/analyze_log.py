@@ -26,6 +26,20 @@ Report sections:
   flags        on/off status bits: on-intervals and total on-time (snapshot)
   bus          bus-error incidents (bus_errors rising, TEC), last stats line
   compressor   runs from VERDICHTERDREHZAHL with duration and key values
+  restarts     controller restarts: ~1 min with every status bit off (SCHALTPROGRAMM_AKTIV
+               too), sensors at 0, daily (_TAG_) counters dropping away from midnight,
+               Kessel re-broadcasting date/time right after a bus-error burst; with the
+               state just before (DHW request age, SERVICE, temperatures)
+  dhw          one line per DHW episode (WARMWASSERBEREITUNG on): how it ended (setpoint,
+               EVU, restart, SERVICE = E15, switched off), tank, compressor runs, NHZ,
+               "stuck" time (DHW on, compressor off, no EVU), collector max; episodes
+               >= 11 h flagged as E15 risk; merged across a restart only when flagged
+  starts       every compressor start with state (DHW/heating) and collector/VL/RL/tank,
+               collector histogram (5 K bins) of DHW-stuck time vs DHW starts
+  plausibility collector > 100, VL > 75, sensors exactly 0 outside restarts, median
+               VL-RL and collector-VL per state
+               (these four use the BETRIEBS_STATUS bits of a frame log or the on/off
+               columns of a snapshot)
   counters     energy/runtime/start counters first -> last, drops flagged
   values       min/median/max/first/last of every numeric value
   extremes     where the key temperatures and pressures peaked
@@ -38,9 +52,11 @@ Usage:
   tools/analyze_log.py thz-0150.csv --preset presets/pirogoff-efficiency-preset.json --hourly
   tools/analyze_log.py thz-0150.csv --only faults,bus --tz Europe/Berlin
   tools/analyze_log.py thz-0150.values-1.csv --clock-from thz-0150.csv
+  tools/analyze_log.py thz-0001.values.csv --clock-from thz-0001.csv --only restarts,dhw,starts
 Only the Python standard library is needed.
 """
 import argparse
+import bisect
 import csv
 import json
 import re
@@ -71,8 +87,24 @@ COUNTER_RE = re.compile(r"(_SUM_|_SUMME_|STARTS|^LAUFZEIT_)")
 LIVE_RE = re.compile(r"(TEMP$|ISTTEMP|_IST$|DRUCK|DREHZAHL|LEISTUNG_RELATIV|HEIZ_KUEHL_LEISTUNG|"
                      r"MOTOR|STATUS|FEUCHTE|TAUPUNKT|_TAG_|UEBERHITZUNG|EXV|VOLUMENSTROM|"
                      r"^(MINUTE|STUNDE|TAG|MONAT|JAHR|WOCHENTAG)$|TEMPERATUR$|_SOLL$|UNKNOWN)")
-SECTIONS = ["overview", "events", "faults", "raw", "flags", "bus", "compressor", "counters", "values",
-            "extremes", "changes", "hourly", "preset"]
+SECTIONS = ["overview", "events", "faults", "raw", "flags", "bus", "compressor", "restarts", "dhw", "starts",
+            "plausibility", "counters", "values", "extremes", "changes", "hourly", "preset"]
+# BETRIEBS_STATUS bit -> name of the matching on/off column in snapshot logs.
+STATUS_BITS = [(0, "SCHALTPROGRAMM_AKTIV"), (1, "VERDICHTER"), (2, "HEIZEN"), (4, "WARMWASSERBEREITUNG"),
+               (5, "ELEKTRISCHE_NACHERWAERMUNG"), (6, "SERVICE"), (7, "EVU_SPERRE"), (10, "HEIZKREISPUMPE")]
+B_PROG, B_COMP, B_HEAT, B_WW, B_NHZ, B_SERV, B_EVU, B_HKP = (1 << b for b, _ in STATUS_BITS)
+B_KNOWN = sum(1 << b for b, _ in STATUS_BITS)
+TANK, COLL, VL, RL, WW_SET = ("SPEICHERISTTEMP", "SAMMLERISTTEMP", "VORLAUFISTTEMP", "RUECKLAUFISTTEMP",
+                              "SPEICHERSOLLTEMP")
+TL_VALUES = [TANK, COLL, VL, RL, WW_SET]
+# Sensors that never read exactly 0 in a working, heated house; several at 0 at once = controller restart.
+RESTART_SENSORS = [TANK, COLL, VL, RL, "DRUCK_HEIZKREIS"]
+ZERO_SENSORS = [TANK, COLL, VL, RL, "DRUCK_HEIZKREIS", "DRUCK_HOCHDRUCK", "DRUCK_NIEDERDRUCK", "RAUMISTTEMP",
+                "ABLUFTTEMP", "HEISSGAS_TEMP", "VERFLUESSIGER_TEMP", "INVERTERTEMPERATUR", "OLSUMPFTEMPERATUR",
+                "AUSSENTEMP", "VERDAMPFERTEMP"]
+ZERO_CAN_BE_REAL = {"AUSSENTEMP", "VERDAMPFERTEMP"}
+COLL_STUCK = 75     # collector temp counted as "hot" in DHW-stuck time (MAX_VORLAUFTEMP_WW is 75 here)
+E15_HOURS = 11      # DHW episodes this long run into MAX_DAUER_WW_ERZEUGUNG (12 h) -> E15
 
 
 def load_fault_table():
@@ -111,6 +143,30 @@ def kv(text):
 def _chain(first, rest):
     yield first
     yield from rest
+
+
+class Hold:
+    """Sample-and-hold lookup in a time-sorted [(t, v)] list for non-decreasing query times."""
+
+    def __init__(self, xs, max_age=None):
+        self.xs, self.i, self.max_age = xs, 0, max_age
+
+    def at(self, t):
+        xs = self.xs
+        while self.i < len(xs) and xs[self.i][0] <= t:
+            self.i += 1
+        if not self.i:
+            return None
+        t0, v = xs[self.i - 1]
+        return v if self.max_age is None or t - t0 <= self.max_age else None
+
+
+def median(xs):
+    return statistics.median(xs) if xs else None
+
+
+def f1(v, w=5):
+    return f"{v:{w}.1f}" if v is not None else f"{'-':>{w}}"
 
 
 CANDUMP_RE = re.compile(r"\((\d+(?:\.\d+)?)\)\s+\S+\s+([0-9A-Fa-f]+)#([0-9A-Fa-f]*)(.*)")
@@ -265,6 +321,7 @@ class Report:
     def __init__(self, log, tz, out=sys.stdout):
         self.log, self.out = log, out
         self.tz = ZoneInfo(tz) if (tz and ZoneInfo) else None
+        self._tl = self._rs = None   # status timeline and restarts, built on first use
 
     def p(self, *a):
         print(*a, file=self.out)
@@ -415,14 +472,10 @@ class Report:
                 for a, b in ivs:
                     self.p(f"      {self.ts(a)} -> {self.ts(b, '%d.%m. %H:%M:%S')}  ({fmt_dur(b - a)})")
 
-    def bus(self, gap):
-        L = self.log
-        self.head("bus")
-        if not L.stats:
-            self.p("  no stats/bus events in this log")
-            return
+    def bus_incidents(self):
+        """Bursts of rising bus_errors in the stats/bus events (gaps <= 30 s merged)."""
         inc, cur, prev_be = [], None, None
-        for t, name, s in L.stats:
+        for t, name, s in self.log.stats:
             be = num(s.get("bus_errors"))
             if be is None:
                 continue
@@ -434,6 +487,15 @@ class Report:
                     cur = dict(start=t, end=t, errors=be - prev_be, tec=num(s.get("tec")) or 0)
                     inc.append(cur)
             prev_be = be
+        return inc
+
+    def bus(self, gap):
+        L = self.log
+        self.head("bus")
+        if not L.stats:
+            self.p("  no stats/bus events in this log")
+            return
+        inc = self.bus_incidents()
         self.p(f"  bus-error incidents: {len(inc)}")
         for c in inc:
             rx = [x for x in L.rx_times if c["start"] - 60 <= x <= c["end"] + 5]
@@ -479,6 +541,427 @@ class Report:
             self.p(f"  {self.ts(a):15} {self.ts(b, '%H:%M:%S')}  {(b-a)/60:5.0f}  "
                    f"{rng('VERDICHTERDREHZAHL', a, b, max):>7}  {rng('VORLAUFISTTEMP', a, b, max):>6}  "
                    f"{spr:>11}  {rng('DRUCK_HOCHDRUCK', a, b, max):>6}  {rng('HEISSGAS_TEMP', a, b, max):>6}")
+
+    # --- status timeline: restarts, dhw, starts, plausibility --------------
+    def timeline(self):
+        """Status bits and key values at every BETRIEBS_STATUS sample (frames) or row (snapshot).
+
+        dict T (times), B (BETRIEBS_STATUS bit mask), D (seconds a sample stands for, capped),
+        V (name -> value held at each T), source; None without status information."""
+        if self._tl is not None:
+            return self._tl or None
+        L = self.log
+        T, B = [], []
+        names = [n for _, n in STATUS_BITS if n in L.flags]
+        if names:
+            holds = [(1 << b, Hold(L.flags[n])) for b, n in STATUS_BITS if n in L.flags]
+            for t, _ in L.flags.get("SCHALTPROGRAMM_AKTIV") or L.flags[names[0]]:
+                T.append(t)
+                B.append(sum(m for m, h in holds if h.at(t)))
+            age, source = 60, "snapshot on/off columns"
+        else:
+            for t, v in L.series.get("BETRIEBS_STATUS", []):
+                T.append(t)
+                B.append(int(v))
+            age, source = 300, "BETRIEBS_STATUS bits"
+        if not T:
+            self._tl = {}
+            return None
+        V = {}
+        for n in TL_VALUES:
+            h = Hold(L.series.get(n, []), None if n == WW_SET else age)
+            V[n] = [h.at(t) for t in T]
+        dts = [b - a for a, b in zip(T, T[1:])]
+        cap = max(60.0, 3 * statistics.median(dts)) if dts else 0.0
+        self._tl = dict(T=T, B=B, D=[min(d, cap) for d in dts] + [0.0], V=V, source=source,
+                        step=median(dts) or 0)
+        return self._tl
+
+    def local(self, t):
+        if self.log.epoch_offset is None:
+            return None
+        dt = datetime.fromtimestamp(t + self.log.epoch_offset, timezone.utc)
+        return dt.astimezone(self.tz) if self.tz else dt
+
+    def near_midnight(self, t):
+        d = self.local(t)
+        return d is not None and (d.hour * 60 + d.minute >= 23 * 60 + 30 or d.hour * 60 + d.minute < 45)
+
+    def restart_list(self):
+        """Controller restarts: clusters of signals (within 180 s) with at least one strong signal."""
+        if self._rs is not None:
+            return self._rs
+        L, tl = self.log, self.timeline()
+        sig = []  # (t0, t1, strong, text)
+        if tl:
+            T, B = tl["T"], tl["B"]
+            i, n = 0, len(T)
+            while i < n:
+                if B[i] & B_KNOWN:
+                    i += 1
+                    continue
+                j = i
+                while j + 1 < n and not B[j + 1] & B_KNOWN:
+                    j += 1
+                t1 = T[j + 1] if j + 1 < n else T[j]
+                sig.append((T[i], t1, t1 - T[i] <= 900,
+                            f"all status bits off (SCHALTPROGRAMM_AKTIV too) for {fmt_dur(t1 - T[i])}"))
+                i = j + 1
+        zeros = []
+        for name in RESTART_SENSORS:
+            xs = L.series.get(name, [])
+            k = 0
+            while k < len(xs):
+                if xs[k][1] != 0:
+                    k += 1
+                    continue
+                m = k
+                while m + 1 < len(xs) and xs[m + 1][1] == 0:
+                    m += 1
+                t1 = xs[m + 1][0] if m + 1 < len(xs) else xs[m][0]
+                if t1 - xs[k][0] <= 900:  # a sensor stuck at 0 for long is a plausibility issue
+                    zeros.append((xs[k][0], t1, name))
+                k = m + 1
+        grp = []
+        for t0, t1, name in sorted(zeros):
+            if grp and t0 <= grp[-1][1] + 60:
+                grp[-1][1] = max(grp[-1][1], t1)
+                grp[-1][2].add(name)
+            else:
+                grp.append([t0, t1, {name}])
+        for t0, t1, ns in grp:
+            sig.append((t0, t1, len(ns) >= 2, "sensors read 0: " + ", ".join(sorted(ns))))
+        for name in sorted(n for n in L.series if "_TAG_" in n and not n.endswith("_WH")):
+            xs = L.series[name]
+            later = Hold(xs)
+            for (_, a), (t, b) in zip(xs, xs[1:]):
+                if not (a >= 0.1 and b <= a * 0.5):
+                    continue
+                v = later.at(t + 400)  # a kWh/Wh read-out race recovers at the next read, a reset does not
+                if (v is not None and v > a * 0.5) or self.near_midnight(t):
+                    continue
+                sig.append((t, t, L.epoch_offset is not None,
+                            f"daily counter {name} dropped {a:g} -> {b:g} away from midnight"
+                            + ("" if L.epoch_offset is not None else " (no clock: may be the midnight reset)")))
+        inc = self.bus_incidents()
+        tag = [t for t, _ in L.series.get("TAG", [])]
+        for a, b in zip(tag, tag[1:]):
+            if not 2 <= b - a <= 20:  # < 2 s: the same block seen as WRITE and RESP
+                continue
+            near = [c for c in inc if c["start"] - 10 <= a <= c["end"] + 120]
+            sig.append((a, b, bool(near), "Kessel re-broadcast date/time (TAG/STUNDE/MINUTE WRITE, again "
+                        f"{b - a:.0f}s later)" + (f", {a - near[0]['end']:+.0f}s after the bus-error burst"
+                                                   if near else "")))
+        for c in inc:
+            sig.append((c["start"], c["end"], False,
+                        f"bus-error burst +{c['errors']:.0f} errors, TEC max {c['tec']:.0f}"))
+        cl = []
+        for t0, t1, strong, text in sorted(sig):
+            # daily counters are polled only every few minutes: their drop shows up late
+            if cl and t0 <= cl[-1]["end"] + (600 if text.startswith("daily counter") else 180):
+                c = cl[-1]
+                c["end"] = max(c["end"], t1)
+                c["strong"] |= strong
+                if text not in c["seen"]:
+                    c["seen"].append(text)
+            else:
+                cl.append(dict(start=t0, end=t1, strong=strong, seen=[text]))
+        self._rs = [c for c in cl if c["strong"]]
+        return self._rs
+
+    def in_restart(self, t, pre=60, post=300):
+        return next((c for c in self.restart_list() if c["start"] - pre <= t <= c["end"] + post), None)
+
+    def state_at(self, k):
+        """Readable state at timeline sample k: active bits, DHW request age, temperatures."""
+        tl = self.timeline()
+        T, B, V = tl["T"], tl["B"], tl["V"]
+        bits = B[k]
+        on = [n for b, n in STATUS_BITS if bits & (1 << b) and n not in ("SCHALTPROGRAMM_AKTIV",)]
+        txt = "bits on: " + (" ".join(on) or "none")
+        if bits & B_WW:
+            j = k
+            while j > 0 and B[j - 1] & B_WW:
+                j -= 1
+            txt += f"; DHW request active {'>= ' if j == 0 else ''}{(T[k] - T[j]) / 60:.0f} min"
+        return txt + (f"; tank {f1(V[TANK][k], 0)}, collector {f1(V[COLL][k], 0)}, VL {f1(V[VL][k], 0)}, "
+                      f"RL {f1(V[RL][k], 0)}, WW setpoint {f1(V[WW_SET][k], 0)}")
+
+    def clock_offset(self):
+        """Median minutes the Kessel clock (STUNDE/MINUTE writes) is ahead of the probe's NTP time."""
+        S = self.log.series
+        if self.log.epoch_offset is None or not S.get("STUNDE") or not S.get("MINUTE"):
+            return None
+        mins = Hold(S["MINUTE"])
+        diffs = []
+        for t, h in S["STUNDE"]:
+            m = mins.at(t + 1)
+            d = self.local(t)
+            if m is None:
+                continue
+            diffs.append(((h * 60 + m) - (d.hour * 60 + d.minute) + 720) % 1440 - 720)
+        return median(diffs)
+
+    def candump_only(self):
+        if self.log.format == "candump":
+            self.p("  candump log carries no decoded values: run this on the decoded frame log (.csv)")
+            return True
+        return False
+
+    def restarts(self):
+        self.head("controller restarts")
+        if self.candump_only():
+            return
+        tl, rs = self.timeline(), self.restart_list()
+        self.p("  strong signals: all status bits off <= 15 min, >= 2 sensors at 0, a daily (_TAG_) counter "
+               "dropping away from midnight, Kessel date/time re-broadcast right after a bus-error burst")
+        off = self.clock_offset()
+        if off is not None:
+            self.p(f"  Kessel clock vs probe NTP: {off:+.0f} min (its midnight counter reset is at "
+                   f"{(24 * 60 - off) % 1440 // 60:02.0f}:{(24 * 60 - off) % 60:02.0f} probe time)")
+        if self.log.epoch_offset is None:
+            self.p("  (no clock: midnight resets of the daily counters cannot be told apart)")
+        self.p(f"  restarts found: {len(rs)}")
+        for c in rs:
+            self.p(f"  {self.ts(c['start'])} -> {self.ts(c['end'], '%H:%M:%S')}")
+            for s in c["seen"]:
+                self.p(f"      seen:   {s}")
+            if tl:
+                k = bisect.bisect_left(tl["T"], c["start"] - 5) - 1
+                while k >= 0 and not tl["B"][k] & B_KNOWN:
+                    k -= 1
+                if k >= 0:
+                    self.p(f"      before: {self.ts(tl['T'][k], '%H:%M:%S')} {self.state_at(k)}")
+                else:
+                    self.p("      before: log starts here")
+                k = bisect.bisect_left(tl["T"], c["end"])
+                while k < len(tl["T"]) and not tl["B"][k] & B_KNOWN:
+                    k += 1
+                if k < len(tl["T"]):
+                    self.p(f"      after:  {self.ts(tl['T'][k], '%H:%M:%S')} {self.state_at(k)}")
+
+    def dhw_episodes(self):
+        tl = self.timeline()
+        if not tl:
+            return []
+        T, B, D, V = tl["T"], tl["B"], tl["D"], tl["V"]
+        n, raw = len(T), []
+        i = 0
+        while i < n:
+            if not B[i] & B_WW:
+                i += 1
+                continue
+            j = i
+            while j < n and B[j] & B_WW:
+                j += 1
+            raw.append((i, j))  # samples i..j-1 on, j = first sample with DHW off (n: log end)
+            i = j
+        eps = []
+        for i, j in raw:
+            if eps and eps[-1]["j"] < n:
+                r = self.in_restart(T[eps[-1]["j"]], 60, 60)
+                if r and T[i] <= r["end"] + 600:
+                    eps[-1]["j"] = j
+                    eps[-1]["via"].append(r)
+                    eps[-1]["parts"].append((i, j))
+                    continue
+            eps.append(dict(i=i, j=j, via=[], parts=[(i, j)]))
+        for e in eps:
+            i, j = e["i"], e["j"]
+            on = [k for k in range(i, j) if B[k] & B_WW]
+            tank = [V[TANK][k] for k in on if V[TANK][k]]
+            coll = [V[COLL][k] for k in on if V[COLL][k]]
+            stuck = [k for k in on if not B[k] & (B_COMP | B_EVU)]
+            sets = [V[WW_SET][k] for k in on if V[WW_SET][k] is not None]
+            e.update(t0=T[i], t1=T[j] if j < n else T[-1], from_start=i == 0, open=j >= n,
+                     tank=tank, setpoint=median(sets), coll_max=max(coll) if coll else None,
+                     runs=sum(1 for k in on if B[k] & B_COMP and (k == i or not B[k - 1] & B_COMP)),
+                     comp=sum(D[k] for k in on if B[k] & B_COMP), nhz=sum(D[k] for k in on if B[k] & B_NHZ),
+                     stuck=sum(D[k] for k in stuck),
+                     hot=sum(D[k] for k in stuck if (V[COLL][k] or 0) > COLL_STUCK))
+            e["dur"] = e["t1"] - e["t0"]
+            tank_end = tank[-1] if tank else None
+            if e["open"]:
+                why = "log end (still on)"
+            elif self.in_restart(e["t1"], 60, 60):
+                why = "restart"
+            else:
+                after = [B[k] for k in range(j, n) if T[k] <= e["t1"] + 120]
+                if any(b & B_SERV for b in [B[j - 1]] + after) and not B[i] & B_SERV:
+                    why = "SERVICE (E15)"
+                elif (B[j - 1] | B[j]) & B_EVU:
+                    why = "EVU lock"
+                elif e["setpoint"] is not None and tank_end is not None and tank_end >= e["setpoint"] - 1:
+                    why = "setpoint reached"
+                else:
+                    why = "switched off"
+            e["why"] = why
+        return eps
+
+    def dhw(self):
+        self.head("DHW episodes (WARMWASSERBEREITUNG on)")
+        if self.candump_only():
+            return
+        tl = self.timeline()
+        if not tl:
+            self.p("  no status information (BETRIEBS_STATUS / on-off columns)")
+            return
+        S = self.log.series
+        sett = [f"{n}={S[n][-1][1]:g}" for n in ("MAX_DAUER_WW_ERZEUGUNG", "HYSTERESE_WW", "MAX_VORLAUFTEMP_WW",
+                                                 "SPEICHERSOLLTEMP_TAG", "SPEICHERSOLLTEMP_NACHT") if S.get(n)]
+        self.p(f"  status from {tl['source']}, sample step {tl['step']:.0f}s"
+               + (f"; settings: {' '.join(sett)}" if sett else ""))
+        self.p(f"  stuck = DHW on, compressor off, no EVU lock; hot = stuck with collector > {COLL_STUCK}")
+        eps = self.dhw_episodes()
+        self.p("  start           end             dur  ended by            tank start->max->end   set"
+               "  runs comp_min nhz_min stuck_min coll_max hot%  flags")
+        for e in eps:
+            tk = e["tank"]
+            tank = f"{tk[0]:.1f}->{max(tk):.1f}->{tk[-1]:.1f}" if tk else "-"
+            flags = []
+            if e["why"] == "SERVICE (E15)":
+                flags.append("E15")
+            elif e["dur"] >= E15_HOURS * 3600:
+                flags.append("E15 RISK")
+            if e["from_start"]:
+                flags.append("began before log")
+            for r in e["via"]:
+                flags.append(f"merged across restart {self.ts(r['start'], '%d.%m. %H:%M')}")
+            if e["via"]:
+                T = tl["T"]
+                flags.append("parts " + "+".join(fmt_dur((T[j] if j < len(T) else T[-1]) - T[i])
+                                                 for i, j in e["parts"]))
+            hot = f"{e['hot'] / e['stuck'] * 100:4.0f}" if e["stuck"] else f"{'-':>4}"
+            self.p(f"  {self.ts(e['t0']):15} {self.ts(e['t1']):15} {('>=' if e['from_start'] else '') + fmt_dur(e['dur']):>6}"
+                   f"  {e['why']:18} {tank:>21} {f1(e['setpoint'])} {e['runs']:>5} {e['comp'] / 60:8.0f}"
+                   f" {e['nhz'] / 60:7.0f} {e['stuck'] / 60:9.0f} {f1(e['coll_max'], 8)} {hot}  {', '.join(flags)}")
+        tot = sum(e["dur"] for e in eps)
+        self.p(f"  episodes: {len(eps)}, DHW on {tot / 3600:.1f} h, stuck {sum(e['stuck'] for e in eps) / 3600:.1f} h "
+               f"(hot {sum(e['hot'] for e in eps) / 3600:.1f} h), compressor in DHW {sum(e['comp'] for e in eps) / 3600:.1f} h, "
+               f"NHZ {sum(e['nhz'] for e in eps) / 60:.0f} min; E15: {sum(e['why'] == 'SERVICE (E15)' for e in eps)}, "
+               f"E15 risk (>= {E15_HOURS} h): {sum(e['why'] != 'SERVICE (E15)' and e['dur'] >= E15_HOURS * 3600 for e in eps)}")
+        c = Counter(e["why"] for e in eps)
+        self.p("  ended by: " + ", ".join(f"{k} {v}" for k, v in c.most_common()))
+
+    def starts(self):
+        self.head("compressor starts (VERDICHTER bit off -> on)")
+        if self.candump_only():
+            return
+        tl = self.timeline()
+        if not tl:
+            self.p("  no status information (BETRIEBS_STATUS / on-off columns)")
+            return
+        T, B, D, V = tl["T"], tl["B"], tl["D"], tl["V"]
+        rows = []
+        self.p("  time            state     collector    VL    RL  tank")
+        for k in range(1, len(T)):
+            if B[k] & B_COMP and not B[k - 1] & B_COMP:
+                st = "DHW" if B[k] & B_WW else "heating" if B[k] & B_HEAT else "other"
+                rows.append((st, V[COLL][k]))
+                self.p(f"  {self.ts(T[k]):15} {st:8} {f1(V[COLL][k], 10)} {f1(V[VL][k])} {f1(V[RL][k])} {f1(V[TANK][k])}")
+        c = Counter(st for st, _ in rows)
+        self.p(f"  starts: {len(rows)} (" + ", ".join(f"{k} {v}" for k, v in c.most_common()) + ")")
+        for st in ("DHW", "heating"):
+            cs = [v for s, v in rows if s == st and v]
+            if cs:
+                self.p(f"  collector at {st} starts: max {max(cs):.1f}, median {statistics.median(cs):.1f}, "
+                       f"> {COLL_STUCK}: {sum(v > COLL_STUCK for v in cs)}")
+        hist_stuck, hist_start = Counter(), Counter()
+        for k in range(len(T)):
+            if B[k] & B_WW and not B[k] & (B_COMP | B_EVU) and V[COLL][k]:
+                hist_stuck[int(V[COLL][k] // 5) * 5] += D[k] / 60
+        for st, v in rows:
+            if st == "DHW" and v:
+                hist_start[int(v // 5) * 5] += 1
+        if hist_stuck or hist_start:
+            self.p("  collector   DHW-stuck min   DHW starts")
+            for b in sorted(set(hist_stuck) | set(hist_start)):
+                self.p(f"  {b:3d}-{b + 5:<3d} C   {hist_stuck[b]:13.0f}   {hist_start[b]:10d}")
+
+    def plausibility(self):
+        self.head("sensor plausibility")
+        if self.candump_only():
+            return
+        L = self.log
+        for name, lim in ((COLL, 100), (VL, 75)):
+            xs = L.series.get(name, [])
+            hi = [(t, v) for t, v in xs if v > lim]
+            secs = sum(min(b[0] - a[0], 600) for a, b in zip(xs, xs[1:]) if a[1] > lim)
+            line = f"  {name} > {lim}: {len(hi)} samples, ~{fmt_dur(secs)}"
+            if hi:
+                line += (f", max {max(v for _, v in hi):g}, first {self.ts(hi[0][0])}, last {self.ts(hi[-1][0])}")
+            self.p(line)
+        self.p("  sensors reading exactly 0 outside restarts:")
+        any_zero = False
+        for name in ZERO_SENSORS:
+            z = [t for t, v in L.series.get(name, []) if v == 0]
+            zr = [t for t in z if self.in_restart(t)]
+            zo = [t for t in z if not self.in_restart(t)]
+            if zo or zr:
+                any_zero = True
+                self.p(f"    {name:22} {len(zo)} samples outside restarts"
+                       + (f" ({self.ts(zo[0])} .. {self.ts(zo[-1])})" if zo else "")
+                       + f", {len(zr)} during restarts" + ("  (0 can be a real value)" if name in ZERO_CAN_BE_REAL else ""))
+        if not any_zero:
+            self.p("    none")
+        tl = self.timeline()
+        if not tl:
+            return
+        T, B, D, V = tl["T"], tl["B"], tl["D"], tl["V"]
+        groups = defaultdict(lambda: ([], [], [], [0.0]))
+        for k in range(len(T)):
+            b = B[k]
+            vl, rl, co = V[VL][k], V[RL][k], V[COLL][k]
+            if not b & B_KNOWN or not (vl and rl and co) or self.in_restart(T[k]):
+                continue
+            st = ("DHW + compressor" if b & B_WW and b & B_COMP else
+                  "DHW stuck" if b & B_WW and not b & B_EVU and not b & B_COMP else
+                  "heating + compressor" if b & B_HEAT and b & B_COMP else
+                  "idle" if not b & (B_COMP | B_WW) else None)
+            if st:
+                g = groups[st]
+                g[0].append(vl - rl)
+                g[1].append(co - vl)
+                g[2].append(co)
+                g[3][0] += D[k]
+        self.p("  state                    hours  median VL-RL  median coll-VL  median coll")
+        for st in ("heating + compressor", "DHW + compressor", "DHW stuck", "idle"):
+            g = groups.get(st)
+            if g:
+                self.p(f"  {st:22} {g[3][0] / 3600:7.1f} {statistics.median(g[0]):13.1f} "
+                       f"{statistics.median(g[1]):15.1f} {statistics.median(g[2]):12.1f}")
+        self.collector_checks()
+
+    def collector_checks(self):
+        """VL of HK1 is mixed from collector and return (ANTEIL_VORLAUF_HK1), so the collector is the
+        measured flow sensor. With the compressor running, water after the condenser cannot be hotter
+        than the condensing temperature: a collector reading far above it is a sensor/wiring fault."""
+        L = self.log
+        co, rl, vl = L.series.get(COLL, []), L.series.get(RL, []), L.series.get(VL, [])
+        share = (L.series.get("ANTEIL_VORLAUF_HK1") or [(0, 30)])[-1][1] / 100.0
+        if co and rl and vl:
+            hc, hr = Hold(co, 600), Hold(rl, 600)
+            res = [v - (share * c + (1 - share) * r) for t, v in vl if v
+                   for c, r in [(hc.at(t), hr.at(t))] if c and r]
+            if res:
+                a = sorted(abs(x) for x in res)
+                self.p(f"  VL vs {share:.0%} collector + {1 - share:.0%} RL: median {statistics.median(res):+.2f} K, "
+                       f"p95 |dev| {a[int(0.95 * (len(a) - 1))]:.2f} K over {len(res)} samples"
+                       + ("  -> VL is computed, the collector is the real flow sensor" if a[int(0.95 * (len(a) - 1))] < 1.5 else ""))
+        cond, rpm = L.series.get("VERFLUESSIGER_TEMP", []), L.series.get("VERDICHTERDREHZAHL", [])
+        if not (co and cond and rpm):
+            return
+        hc, hr = Hold(cond, 600), Hold(rpm, 600)
+        days = defaultdict(list)
+        for t, c in co:
+            k, n = hc.at(t), hr.at(t)
+            if c and k and n and n > 30:
+                d = self.local(t)
+                days[d.strftime("%d.%m.") if d else "all"].append(c - k)
+        if days:
+            self.p("  collector minus condensing temp while the compressor runs (should be <= ~0 K):")
+            for d, xs in days.items():
+                self.p(f"    {d:8} median {statistics.median(xs):+6.1f} K  max {max(xs):+6.1f} K  n={len(xs)}")
 
     def counters(self):
         self.head("counters (first -> last)")
